@@ -8,6 +8,7 @@ from __future__ import print_function
 import csv
 import hashlib
 import os
+import re
 import resource
 import select
 import shutil
@@ -45,6 +46,10 @@ def median(values):
 def fingerprint(path):
     st = os.stat(path)
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime, st.st_ctime)
+
+def peak_rss_kib(log):
+    match = re.search(br'^Peak RSS: (\d+) KiB$', log, re.M)
+    return int(match.group(1)) if match else None
 
 def main():
     p = OptionParser(usage='%prog --input FILE --directory DIR [options]')
@@ -86,7 +91,9 @@ def main():
         before = fingerprint(options.input)
         print('Local loopback; destination: %s' % os.path.abspath(options.directory))
         print('Range: offset=%d length=%d bytes; runs=%d; fsync=yes; resume=%s' % (offset, length, runs, options.resume))
-        print('Source is read once for SHA-256 before timing (warm-cache comparison).')
+        policy = os.environ.get('ZENT_CACHE_POLICY') or 'auto'
+        child_env = dict(os.environ, ZENT_RESOURCE_STATS='1')
+        print('Source is read once for SHA-256 before timing. Cache policy: %s.' % policy)
         reference = digest(options.input, offset, length)
         rows = []; timings = dict((name, []) for name, _ in cases)
         for iteration in range(runs):
@@ -98,7 +105,7 @@ def main():
                 receiver = subprocess.Popen([options.zent, '--recv', '--bind', '127.0.0.1',
                                              '--port', str(port), '--output', output, '--fsync',
                                              '--idle-timeout', '120', '--no-progress'] + extra + resume_args,
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env)
                 if not select.select([receiver.stderr], [], [], 10)[0]:
                     raise RuntimeError('receiver did not start')
                 first = receiver.stderr.readline()
@@ -111,7 +118,7 @@ def main():
                                            '--port', str(port), '--input', options.input,
                                            '--skip', str(offset), '--bs', '1', '--length', str(length),
                                            '--rate-mib', '0', '--idle-timeout', '120', '--no-progress'] + resume_args,
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env)
                 _, send_error = sender.communicate()
                 _, recv_error = receiver.communicate()
                 elapsed = clock()-start
@@ -124,9 +131,17 @@ def main():
                 if os.path.getsize(output) != length or digest(output, 0, length) != reference:
                     raise RuntimeError('received bytes failed SHA-256 verification')
                 speed = length/float(MIB)/elapsed
-                rows.append((name, iteration+1, length, elapsed, speed, cpu))
+                cpu_per_gib = cpu * (1024*MIB) / length
+                sender_rss = peak_rss_kib(send_error)
+                receiver_rss = peak_rss_kib(recv_error)
+                rows.append((name, iteration+1, length, elapsed, speed, cpu, cpu_per_gib,
+                             sender_rss, receiver_rss, policy))
                 timings[name].append(speed)
-                print('%-8s run %d: %8.2f MiB/s  %7.3f s  CPU %6.3f s  SHA-256 OK' % (name, iteration+1, speed, elapsed, cpu))
+                print('%-8s run %d: %8.2f MiB/s  %7.3f s  CPU %6.3f s (%.3f s/GiB)  '
+                      'peak RSS send/recv %s/%s KiB  SHA-256 OK' %
+                      (name, iteration+1, speed, elapsed, cpu, cpu_per_gib,
+                       sender_rss if sender_rss is not None else 'n/a',
+                       receiver_rss if receiver_rss is not None else 'n/a'))
                 if b'pipe enlargement unavailable' in recv_error:
                     print('  Pipe enlargement denied by OS; this run used its original capacity.')
                 sys.stdout.flush()
@@ -143,7 +158,9 @@ def main():
         print('This isolates local receive/storage behavior; it does not measure the PC1-to-PC2 10Gbps link.')
         if csvfile is not None:
             writer = csv.writer(csvfile)
-            writer.writerow(('mode', 'run', 'bytes', 'seconds', 'mib_per_second', 'child_cpu_seconds'))
+            writer.writerow(('mode', 'run', 'bytes', 'seconds', 'mib_per_second', 'child_cpu_seconds',
+                             'cpu_seconds_per_gib', 'sender_peak_rss_kib', 'receiver_peak_rss_kib',
+                             'cache_policy'))
             writer.writerows(rows)
         return 0
     finally:

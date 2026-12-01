@@ -37,6 +37,8 @@ void zent_send_usage(FILE *f) {
  "  --readahead auto|off  auto: 順次読み出しをOSに助言（既定）\n"
  "                        off: 助言しない。OSの先読みは無効になりません\n"
  "  --prefetch-mib N      明示的な先読み窓（0〜2047 MiB、既定: 0で無効）\n"
+ "  --cache-policy auto|stream  stream: 送信済みのページをOSに解放依頼\n"
+ "                        未指定時は環境変数 ZENT_CACHE_POLICY、既定はauto\n"
  "  --connect-retries N   接続拒否時に接続前だけ再試行（1秒間隔、既定: 0）\n"
  "  --resume              両側で指定。確認済みの位置から再開する\n"
  "  --transfer-retries N  --resume 時の通信切断後の再試行（既定: 3）\n"
@@ -100,13 +102,34 @@ static int pace_until(double deadline) {
   if(nanosleep(&delay,NULL)<0 && errno!=EINTR) return -1;
  }
 }
+
+/* Extend the hinted window after enough new data enters it. The kernel
+ * decides how many pages it actually brings into cache. */
+static int prefetch_range(int fd, uint64_t *cursor, uint64_t pos,
+                          uint64_t end, uint64_t window) {
+ const uint64_t batch=16*MIB;
+ uint64_t limit=pos+(window<end-pos ? window : end-pos);
+ uint64_t refill=window<batch ? window : batch;
+ size_t size;
+ if(*cursor<pos) *cursor=pos;
+ if(*cursor==limit || (limit<end && limit-*cursor<refill/2)) return 0;
+ size=(size_t)(limit-*cursor);
+ if(readahead(fd,(off_t)*cursor,size)<0) return -1;
+ *cursor+=size;
+ return 0;
+}
+
 int zent_send(int argc,char **argv) {
- enum { INPUT=256, OFFSET, SKIP, BS, LENGTH, HOST, CORR, PORT, RATE, CHUNK, READAHEAD, PREFETCH, RETRIES, PROGRESS, NO_PROGRESS, RESUME, TRANSFER_RETRIES, TIMEOUT };
- static const struct option opts[]={ {"input",1,0,INPUT},{"offset",1,0,OFFSET},{"skip",1,0,SKIP},{"bs",1,0,BS},{"length",1,0,LENGTH},{"host",1,0,HOST},{"corr",1,0,CORR},{"port",1,0,PORT},{"rate-mib",1,0,RATE},{"send-chunk-mib",1,0,CHUNK},{"readahead",1,0,READAHEAD},{"prefetch-mib",1,0,PREFETCH},{"connect-retries",1,0,RETRIES},{"progress-sec",1,0,PROGRESS},{"no-progress",0,0,NO_PROGRESS},{"resume",0,0,RESUME},{"transfer-retries",1,0,TRANSFER_RETRIES},{"idle-timeout",1,0,TIMEOUT},{"help",0,0,'h'},{0,0,0,0} };
+ enum { INPUT=256, OFFSET, SKIP, BS, LENGTH, HOST, CORR, PORT, RATE, CHUNK, READAHEAD, PREFETCH, RETRIES, PROGRESS, NO_PROGRESS, RESUME, TRANSFER_RETRIES, TIMEOUT, CACHE_POLICY };
+ static const struct option opts[]={ {"input",1,0,INPUT},{"offset",1,0,OFFSET},{"skip",1,0,SKIP},{"bs",1,0,BS},{"length",1,0,LENGTH},{"host",1,0,HOST},{"corr",1,0,CORR},{"port",1,0,PORT},{"rate-mib",1,0,RATE},{"send-chunk-mib",1,0,CHUNK},{"readahead",1,0,READAHEAD},{"prefetch-mib",1,0,PREFETCH},{"connect-retries",1,0,RETRIES},{"progress-sec",1,0,PROGRESS},{"no-progress",0,0,NO_PROGRESS},{"resume",0,0,RESUME},{"transfer-retries",1,0,TRANSFER_RETRIES},{"idle-timeout",1,0,TIMEOUT},{"cache-policy",1,0,CACHE_POLICY},{"help",0,0,'h'},{0,0,0,0} };
  const char *input=NULL,*host=NULL,*port=NULL,*corr=NULL; uint64_t offset=0,length=0,base=0,skip=0,seconds=0,bs=256000000,rate_mib=0,chunk=16,prefetch=0,x,done=0; int havelen=0,fd=-1,sock=-1,c,rc=1,seq=1; unsigned interval=1; struct stat st; off_t pos; unsigned char h[HEADER_SIZE],ack[ACK_SIZE]; double start=0,last=0,deadline=0;
  unsigned retries=0; int timed=0,have_rate=0; const char *env_rate;
  unsigned transfer_retries=3,attempt=0,timeout=0; int resume=0,have_timeout=0,have_transfer_retries=0;
  uint64_t transmitted=0; struct transfer_id identity,current;
+ const char *cache_policy=NULL;
+ long page_size=0;
+ uint64_t cache_cursor,prefetch_cursor;
+ const uint64_t cache_batch=16*MIB;
  while((c=getopt_long(argc,argv,"h",opts,NULL))!=-1) switch(c) {
  case INPUT: input=optarg; break; case HOST: host=optarg; break; case CORR: corr=optarg; break; case PORT: port=optarg; break;
  case OFFSET: if(parse_u64(optarg,&base)) goto bad; break;
@@ -116,6 +139,7 @@ int zent_send(int argc,char **argv) {
  case RATE: if(parse_u64(optarg,&rate_mib)||rate_mib>1048576) goto bad; have_rate=1; break;
  case CHUNK: if(parse_u64(optarg,&chunk)||!chunk||chunk>2047) goto bad; break;
  case PREFETCH: if(parse_u64(optarg,&prefetch)||prefetch>2047) goto bad; break;
+ case CACHE_POLICY: cache_policy=optarg; break;
  case RETRIES: if(parse_u64(optarg,&x)||x>86400) goto bad; retries=(unsigned)x; break;
  case RESUME: resume=1; break;
  case TRANSFER_RETRIES: if(parse_u64(optarg,&x)||x>86400) goto bad; transfer_retries=(unsigned)x; have_transfer_retries=1; break;
@@ -126,6 +150,7 @@ int zent_send(int argc,char **argv) {
  }
  if(optind!=argc||!input||!port||!havelen||!seconds||!!host==!!corr) goto bad;
  if(have_transfer_retries && !resume) goto bad;
+ if(init_cache_policy(cache_policy,&page_size)<0) goto out;
  if(resume && !have_timeout) timeout=120;
  env_rate=getenv("ZENT_RATE_MIB");
  if(!have_rate && env_rate && *env_rate && (parse_u64(env_rate,&rate_mib)||rate_mib>1048576)) { fprintf(stderr,"Invalid ZENT_RATE_MIB: use an integer from 0 to 1048576\n"); goto out; }
@@ -146,6 +171,7 @@ int zent_send(int argc,char **argv) {
  signal(SIGPIPE,SIG_IGN);
  start=last=now_sec(); timed=1;
  chunk*=MIB; prefetch*=MIB;
+ if(page_size>0 && chunk>cache_batch) chunk=cache_batch;
  if(rate_mib) {
   uint64_t pace_chunk=(rate_mib*MIB)/20;
   if(pace_chunk>4*MIB) pace_chunk=4*MIB;
@@ -171,14 +197,20 @@ int zent_send(int argc,char **argv) {
   fprintf(stderr,"Confirmed: %llu/%llu bytes; sending %llu remaining bytes\n",(unsigned long long)done,(unsigned long long)length,(unsigned long long)(length-done));
  }
  pos=(off_t)(offset+done);
+ cache_cursor=prefetch_cursor=(uint64_t)pos;
  progress_begin(done,now_sec()); last=now_sec();
  while(done<length) {
   size_t nreq=(size_t)((length-done<chunk)?length-done:chunk); ssize_t n; double before=0;
-  if(prefetch) { uint64_t remain=length-done, ahead=remain<prefetch?remain:prefetch; if(readahead(fd,pos,(size_t)ahead)<0) { progress_perror("readahead (continuing)"); prefetch=0; } }
+  if(prefetch && prefetch_range(fd,&prefetch_cursor,(uint64_t)pos,offset+length,prefetch)<0) {
+   progress_perror("readahead (continuing)"); prefetch=0;
+  }
   if(rate_mib) { before=now_sec(); if(before<=0) { progress_clear(); fprintf(stderr,"Cannot read monotonic clock for rate limit\n"); goto out; } if(deadline<before) deadline=before; }
   n=sendfile(sock,fd,&pos,nreq); if(n<0) { if(errno==EINTR) continue; progress_perror("sendfile"); goto disconnected; } if(!n) { progress_clear(); fprintf(stderr,"Unexpected input EOF\n"); goto out; } done+=(uint64_t)n; transmitted+=(uint64_t)n;
   if(rate_mib) { deadline+=(double)n/((double)rate_mib*1048576.0); if(pace_until(deadline)<0) { progress_perror("rate limit wait"); goto out; } }
   progress("sent",done,length,start,&last,interval);
+  /* Keep a recent batch for pages still referenced by TCP. */
+  if(page_size>0 && (uint64_t)pos-cache_cursor>=2*cache_batch)
+   release_cache(fd,&cache_cursor,(uint64_t)pos-cache_batch,&page_size);
  }
  progress_clear();
  if(resume && (source_identity(fd,input,offset,length,&current)<0 || current.size!=identity.size || memcmp(current.bytes,identity.bytes,identity.size))) { fprintf(stderr,"Source changed during transfer\n"); goto out; }
@@ -190,6 +222,7 @@ int zent_send(int argc,char **argv) {
  if(resume) fprintf(stderr,"Payload sent; waiting for receiver to save and acknowledge\n");
  if(read_full(sock,ack,sizeof(ack))<0) { progress_perror("read ACK"); goto disconnected; }
  if(memcmp(ack,"FSTRACK1",8)||get32(ack+8)!=(resume?2U:1U)||get32(ack+12)!=0||get64(ack+16)!=length) { fprintf(stderr,"Receiver failed or sent an invalid ACK (status=%u, bytes=%llu)\n",get32(ack+12),(unsigned long long)get64(ack+16)); goto out; }
+ release_cache(fd,&cache_cursor,(uint64_t)pos,&page_size);
  fprintf(stderr,"Transfer complete: %llu bytes acknowledged\n",(unsigned long long)length); report_timing(transmitted,start); rc=0; goto out;
  disconnected:
  if(resume && network_error(errno) && attempt<transfer_retries) {

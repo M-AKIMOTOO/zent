@@ -9,6 +9,8 @@
 #define PORT_MIN 9000
 #define PORT_MAX 9010
 int parse_u64(const char *, uint64_t *);
+int init_cache_policy(const char *option, long *page_size);
+void release_cache(int fd, uint64_t *cursor, uint64_t end, long *page_size);
 int valid_port(const char *);
 const char *correlator_host(const char *);
 void put32(unsigned char *, uint32_t);

@@ -97,8 +97,23 @@ keeps the final report. Sender time runs from before connection (including any
 retries) until ACK; receiver time runs from accept through file publication and
 ACK. The reported average rate uses those elapsed times. Without --fsync, a
 successful write does not imply the data has reached permanent storage.
-Explicit readahead is advisory and does not guarantee cached bytes. It may
-affect other memory users; benchmark on the target system before enabling it.
+With explicit prefetch, the sender extends the read-ahead window as it
+advances through the file. The kernel decides how much data to bring in.
+
+For a large file read once, use --cache-policy stream on either endpoint.
+With the generated launcher one environment setting applies to both:
+  ZENT_CACHE_POLICY=stream ./zent_<input>_run.sh
+An explicit --cache-policy auto or stream overrides ZENT_CACHE_POLICY for
+that process. The default, auto, leaves cache retention to the OS. Stream
+advises Linux to release full pages within the transferred range. The sender
+retains a recent 16 MiB window while sending and releases the tail after ACK.
+The receiver syncs data every 256 MiB and at completion before advising
+release. With --resume it reuses the syncs at the chosen checkpoint interval.
+With splice, PIPE_MIB=1 on the launcher also requests a 1 MiB kernel pipe
+to move more data per system call when the OS permits it. The OS may retain
+pages still in use. Sync latency can reduce throughput,
+and rereading discarded pages can require disk I/O. Stream works with both
+wire protocol versions and can be enabled independently at each end.
 
 Use --rate-mib 100 to pace sending at up to about 100 MiB/s. Alternatively,
 ZENT_RATE_MIB=100 sets the limit for zent and existing generated sender scripts;
@@ -197,12 +212,16 @@ Relative output directories start at the remote home directory in this mode.
 Set REMOTE_ZENT=/path/to/zent for the remote binary, ZENT=/path/to/zent for the
 local sender, and ZENT_RUN=/path/to/zent-run if the helper is outside PATH.
 Without REMOTE_ZENT, the remote uses zent in PATH, or ~/bin/zent. Receiver tuning
-variables and resume retry/timeout settings are forwarded over SSH. The default
+variables, ZENT_CACHE_POLICY and resume retry/timeout settings are forwarded over SSH.
+The launcher uploads the receiver script in 64 KiB chunks over SSH stdin,
+including schedules larger than the OS limit on a command-line argument. The default
 listener wait is 60 seconds; _run.sh --ready-timeout 300 changes it. SSH uses
 normal authentication/settings and requires bash and setsid on the receiver.
 
 The launcher prints both sides' progress and creates a mode-0600 combined UTC
-log beside the sender script. Use _run.sh --log FILE to choose its path; existing
+log beside the sender script. Set ZENT_RESOURCE_STATS=1 to include each
+endpoint's peak process RSS in the log when /proc/self/status provides it.
+Use _run.sh --log FILE to choose its path; existing
 logs are never overwritten. ZENT_PROGRESS_LOG=1 enables periodic newline-based
 progress even without a terminal; otherwise redirected progress remains quiet.
 On local failure/interruption/control-channel EOF, the launcher terminates the
@@ -217,8 +236,12 @@ The source must already exist and remain unchanged. Default length is up to
 256 MiB; an explicit --length is an exact byte count. This compares splice,
 enlarged pipe, rw and 4/16-MiB batched writes on loopback, rotates case order,
 includes fsync and final ACK in elapsed time, and verifies every output against
-the selected source range using SHA-256. Hash time is excluded; the source is
-read once before timing, so this is a warm-cache comparison. --resume includes
+the selected source range using SHA-256. Hash time is excluded. The source is
+read once before the first run. With ZENT_CACHE_POLICY=stream, later runs may
+have to reread source data from disk. Each result and CSV row includes
+combined sender and receiver CPU seconds per GiB and each process's peak RSS
+in KiB (Linux VmHWM, when available). File page cache and TCP/kernel buffers
+are outside these process RSS figures. --resume includes
 checkpoint overhead. --cases splice,rw selects a subset. --zent selects the
 binary, --port selects a free local port in 9000..9010. It creates/removes its
 own temporary output directory; input/existing outputs are not modified.

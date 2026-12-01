@@ -6,9 +6,12 @@ Python 2.6/3; remote side requires only bash, setsid and zent.
 """
 from __future__ import print_function
 import errno
+import fcntl
 import os
 import re
+import select
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -18,18 +21,16 @@ from optparse import OptionParser
 def quote(value):
     return "'" + value.replace("'", "'\\''") + "'"
 
-def remote_command(script, odir, environ):
+def remote_command(script_size, odir, environ):
     # The receiver's process group is owned by this invocation. EOF on SSH's
     # control stdin kills that group, including on local failure/disconnection.
-    delimiter = 'ZENT_SCRIPT_%d_%d' % (os.getpid(), int(time.time()))
-    while delimiter in script.splitlines():
-        delimiter += '_END'
     assignments = ['output_dir=' + quote(odir),
                    'case "$output_dir" in /*) ;; *) output_dir="$PWD/$output_dir";; esac',
                    'export ZENT_OUTPUT_DIR="$output_dir"',
                    'export ZENT_PROGRESS_LOG=1']
     for name in ('TRANSFER_RETRIES', 'IDLE_TIMEOUT', 'CHECKPOINT_MIB',
-                 'RECEIVE_MODE', 'WRITE_BATCH_MIB', 'PIPE_MIB', 'PROGRESS_SEC'):
+                 'RECEIVE_MODE', 'WRITE_BATCH_MIB', 'PIPE_MIB', 'PROGRESS_SEC',
+                 'ZENT_CACHE_POLICY', 'ZENT_RESOURCE_STATS'):
         if name in environ:
             assignments.append('export %s=%s' % (name, quote(environ[name])))
     if environ.get('REMOTE_ZENT'):
@@ -59,9 +60,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
-cat > "$session_dir/recv.sh" <<'%s'
-%s
-%s
+head -c %d > "$session_dir/recv.sh"
+if [ "$(wc -c < "$session_dir/recv.sh")" -ne %d ]; then
+    echo 'Incomplete receiver script on SSH stdin' >&2
+    exit 1
+fi
 %s
 setsid bash "$session_dir/recv.sh" &
 receiver_pid=$!
@@ -74,7 +77,38 @@ set +e
 wait "$receiver_pid"
 result=$?
 exit "$result"
-''' % (delimiter, script, delimiter, '\n'.join(assignments)))
+''' % (script_size, script_size, '\n'.join(assignments)))
+
+def wait_for_receiver(process, script, size, ready, timeout):
+    # Upload on the control pipe. Keep it open after the last byte so the
+    # remote monitor can use EOF to detect disconnection during the transfer.
+    fd = process.stdin.fileno()
+    fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+    poller = select.poll()
+    poller.register(fd, select.POLLOUT)
+    clock = getattr(time, 'monotonic', time.time)
+    deadline = clock() + timeout
+    remaining = size
+    pending = b''
+    while remaining or not ready.is_set():
+        if process.poll() is not None:
+            raise RuntimeError('receiver/SSH exited before listening (status %s); see log' % process.returncode)
+        if clock() >= deadline:
+            raise RuntimeError('timed out waiting for receiver; see log')
+        if not remaining:
+            ready.wait(0.05)
+        elif poller.poll(50):
+            if not pending:
+                pending = script.read(min(remaining, 65536))
+                if not pending:
+                    raise RuntimeError('receiver script was truncated during upload')
+            try:
+                written = os.write(fd, pending)
+                remaining -= written
+                pending = pending[written:]
+            except OSError as error:
+                if error.errno not in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
 
 def stop_group(process):
     if process is None:
@@ -106,8 +140,6 @@ def main():
         parser.error('invalid SSH host')
     if not re.match(r'^[0-9]+$', options.ready_timeout) or not 1 <= int(options.ready_timeout) <= 86400:
         parser.error('--ready-timeout must be 1..86400')
-    with open(options.receiver, 'rb') as stream:
-        script = stream.read().decode('utf-8')
     if not os.path.isfile(options.sender):
         parser.error('sender script not found')
     logfile = options.log or os.path.splitext(options.sender)[0] + '_run_' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '_%d.log' % os.getpid()
@@ -140,20 +172,18 @@ def main():
         thread.daemon = True; thread.start(); threads.append(thread)
 
     try:
-        command = remote_command(script, options.odir, os.environ).encode('utf-8')
-        receiver = subprocess.Popen([os.environ.get('ZENT_SSH', 'ssh'), '-T',
-                                     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
-                                     options.host, command], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    preexec_fn=os.setsid)
-        forward('recv', receiver)
-        end = time.time() + int(options.ready_timeout)
-        while not ready.is_set():
-            if receiver.poll() is not None:
-                raise RuntimeError('receiver/SSH exited before listening (status %s); see log' % receiver.returncode)
-            if time.time() >= end:
-                raise RuntimeError('timed out waiting for receiver; see log')
-            time.sleep(0.05)
+        with open(options.receiver, 'rb') as script:
+            info = os.fstat(script.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError('receiver script must be a regular file')
+            command = remote_command(info.st_size, options.odir, os.environ)
+            receiver = subprocess.Popen([os.environ.get('ZENT_SSH', 'ssh'), '-T',
+                                         '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+                                         options.host, command], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        close_fds=True, preexec_fn=os.setsid)
+            forward('recv', receiver)
+            wait_for_receiver(receiver, script, info.st_size, ready, int(options.ready_timeout))
         environment = dict(os.environ, ZENT_PROGRESS_LOG='1')
         sender = subprocess.Popen(['bash', options.sender], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, env=environment, preexec_fn=os.setsid)

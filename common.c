@@ -1,5 +1,6 @@
 #include "common.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,37 @@ int parse_u64(const char *s, uint64_t *v) {
 int valid_port(const char *s) {
  uint64_t port;
  return parse_u64(s,&port)==0 && port>=PORT_MIN && port<=PORT_MAX;
+}
+/* Return 1 for stream, 0 for auto, or -1 for an invalid setting. */
+int init_cache_policy(const char *option, long *page_size) {
+ const char *value=option ? option : getenv("ZENT_CACHE_POLICY");
+ *page_size=0;
+ if (!value || (!option && !*value) || !strcmp(value,"auto")) return 0;
+ if (strcmp(value,"stream")) {
+  fprintf(stderr,"Invalid cache policy: use auto or stream\n");
+  return -1;
+ }
+ *page_size=sysconf(_SC_PAGESIZE);
+ if (*page_size<=0) fprintf(stderr,"Cannot determine page size; cache advice disabled\n");
+ return 1;
+}
+
+/* Advise only interior pages of this transfer. Advancing to the aligned
+ * end keeps any trailing partial page available for the next batch. */
+void release_cache(int fd, uint64_t *cursor, uint64_t end, long *page_size) {
+ uint64_t page, first=*cursor, limit;
+ int error;
+ if (*page_size<=0 || end<=first) return;
+ page=(uint64_t)*page_size;
+ if (first%page) first+=page-first%page;
+ limit=end-end%page;
+ if (limit<=first) return;
+ error=posix_fadvise(fd,(off_t)first,(off_t)(limit-first),POSIX_FADV_DONTNEED);
+ if (error) {
+  progress_clear();
+  fprintf(stderr,"Cache advice unavailable: %s (continuing)\n",strerror(error));
+  *page_size=0;
+ } else *cursor=limit;
 }
 const char *correlator_host(const char *s) {
  uint64_t number;
@@ -77,10 +109,28 @@ void progress_clear(void) {
 void progress_perror(const char *message) {
  int saved=errno; progress_clear(); errno=saved; perror(message); errno=saved;
 }
+static void report_peak_rss(void) {
+ const char *setting=getenv("ZENT_RESOURCE_STATS");
+ FILE *status;
+ char line[256];
+ unsigned long kib;
+ if (!setting || strcmp(setting,"1")) return;
+ /* VmHWM belongs to this executable, excluding the pre-exec launcher. */
+ status=fopen("/proc/self/status","r");
+ if (!status) return;
+ while (fgets(line,sizeof(line),status)) {
+  if (sscanf(line,"VmHWM: %lu kB",&kib)==1) {
+   fprintf(stderr,"Peak RSS: %lu KiB\n",kib);
+   break;
+  }
+ }
+ fclose(status);
+}
 void report_timing(uint64_t bytes, double start) {
  double elapsed=now_sec()-start;
  unsigned long long ms;
  if (elapsed<0) elapsed=0;
  ms=(unsigned long long)(elapsed*1000.0);
  fprintf(stderr,"Elapsed: %02llu:%02llu:%02llu.%03llu (%.3f s), average: %.2f MiB/s\n",ms/3600000ULL,(ms/60000ULL)%60ULL,(ms/1000ULL)%60ULL,ms%1000ULL,elapsed,elapsed>0 ? (double)bytes/1048576.0/elapsed : 0.0);
+ report_peak_rss();
 }

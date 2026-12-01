@@ -28,6 +28,8 @@ void zent_recv_usage(FILE *f) {
  "  --receive-mode MODE   splice（既定）または rw（recv/read + write）\n"
  "                        spliceが使えない場合はrwへ切り替える\n"
  "  --write-batch-mib N   rw時にN MiBずつ受信して書く（1〜64、既定: 無効）\n"
+ "  --cache-policy MODE   auto（既定）または stream。環境変数 ZENT_CACHE_POLICY でも指定可\n"
+ "                        stream は定期的に同期し、書き終えたページの解放をOSに助言\n"
  "  --pipe-mib N          spliceパイプの拡大要求（1〜16、既定: OSの値）\n"
  "  --max-bytes N         受け入れる最大バイト数（既定: 9223372036854775807）\n"
  "  --expect-offset N     送信元の開始バイト位置を照合する\n"
@@ -85,9 +87,10 @@ static int listen_on(const char *addr,const char *port) {
  freeaddrinfo(a); return fd;
 }
 static int unsupported(int e) { return e==EINVAL || e==ENOSYS || e==EOPNOTSUPP; }
-static int drain_pipe(int p,int out,size_t count,unsigned char *buf,size_t cap,uint64_t *done) {
+static int drain_pipe(int p,int out,size_t count,uint64_t *done) {
+ unsigned char buf[16384];
  while(count) {
-  size_t want=count<cap?count:cap; ssize_t n;
+  size_t want=count<sizeof(buf)?count:sizeof(buf); ssize_t n;
   do { n=read(p,buf,want); } while(n<0 && errno==EINTR);
   if(n<=0) { if(!n) errno=EIO; return -1; }
   if(write_full(out,buf,(size_t)n)<0) return -1;
@@ -96,17 +99,21 @@ static int drain_pipe(int p,int out,size_t count,unsigned char *buf,size_t cap,u
  return 0;
 }
 int zent_recv(int argc,char **argv) {
- enum { BIND=256,HOST,CORR,PORT,OUTPUT,MODE,MAX,EXPECT_LENGTH,EXPECT_OFFSET,KEEP,SYNC,PROGRESS,NO_PROGRESS,RESUME,CHECKPOINT,TRANSFER_RETRIES,TIMEOUT,BATCH,PIPE };
- static const struct option opts[]={ {"bind",1,0,BIND},{"host",1,0,HOST},{"corr",1,0,CORR},{"port",1,0,PORT},{"output",1,0,OUTPUT},{"receive-mode",1,0,MODE},{"max-bytes",1,0,MAX},{"expect-length",1,0,EXPECT_LENGTH},{"expect-offset",1,0,EXPECT_OFFSET},{"keep-part",0,0,KEEP},{"fsync",0,0,SYNC},{"progress-sec",1,0,PROGRESS},{"no-progress",0,0,NO_PROGRESS},{"resume",0,0,RESUME},{"checkpoint-mib",1,0,CHECKPOINT},{"transfer-retries",1,0,TRANSFER_RETRIES},{"idle-timeout",1,0,TIMEOUT},{"write-batch-mib",1,0,BATCH},{"pipe-mib",1,0,PIPE},{"help",0,0,'h'},{0,0,0,0} };
+ enum { BIND=256,HOST,CORR,PORT,OUTPUT,MODE,MAX,EXPECT_LENGTH,EXPECT_OFFSET,KEEP,SYNC,PROGRESS,NO_PROGRESS,RESUME,CHECKPOINT,TRANSFER_RETRIES,TIMEOUT,BATCH,PIPE,CACHE };
+ static const struct option opts[]={ {"bind",1,0,BIND},{"host",1,0,HOST},{"corr",1,0,CORR},{"port",1,0,PORT},{"output",1,0,OUTPUT},{"receive-mode",1,0,MODE},{"max-bytes",1,0,MAX},{"expect-length",1,0,EXPECT_LENGTH},{"expect-offset",1,0,EXPECT_OFFSET},{"keep-part",0,0,KEEP},{"fsync",0,0,SYNC},{"progress-sec",1,0,PROGRESS},{"no-progress",0,0,NO_PROGRESS},{"resume",0,0,RESUME},{"checkpoint-mib",1,0,CHECKPOINT},{"transfer-retries",1,0,TRANSFER_RETRIES},{"idle-timeout",1,0,TIMEOUT},{"write-batch-mib",1,0,BATCH},{"pipe-mib",1,0,PIPE},{"cache-policy",1,0,CACHE},{"help",0,0,'h'},{0,0,0,0} };
  const char *addr=NULL,*host=NULL,*corr=NULL,*port=NULL,*output=NULL; char *temp=NULL; uint64_t max=INT64_MAX,x,total=0,done=0; int c,listener=-1,sock=-1,out=-1,pipes[2]={-1,-1},mode=1,keep=0,sync_file=0,rc=1,created=0; unsigned interval=1; unsigned char h[HEADER_SIZE],ack[ACK_SIZE],*buf=NULL; size_t cap=1024*1024,pipe_cap=4096; double start=0,last=0;
  uint64_t expected_length=0,expected_offset=0; int check_length=0,check_offset=0,timed=0;
  int resume=0,complete=0,have_timeout=0,have_resume_option=0,batch=0,ready=0;
  unsigned timeout=0,transfer_retries=3,attempt=0; uint64_t checkpoint=256*MIB,pipe_mib=0,accounted=0;
+ const char *cache_policy=NULL;
+ uint64_t cache_cursor=0,last_sync=0;
+ int stream=0; long page_size=0;
  struct resume_state state; struct transfer_id identity; struct stat output_stat;
  memset(&state,0,sizeof(state)); state.lock_fd=-1;
  while((c=getopt_long(argc,argv,"h",opts,NULL))!=-1) switch(c) {
  case BIND: addr=optarg; break; case HOST: host=optarg; break; case CORR: corr=optarg; break; case PORT: port=optarg; break; case OUTPUT: output=optarg; break;
  case MODE: if(!strcmp(optarg,"splice")) mode=1; else if(!strcmp(optarg,"rw")) mode=0; else goto bad; break;
+ case CACHE: cache_policy=optarg; break;
  case MAX: if(parse_u64(optarg,&max)||!max||max>(uint64_t)INT64_MAX) goto bad; break;
  case EXPECT_LENGTH: if(parse_u64(optarg,&expected_length)||!expected_length||expected_length>(uint64_t)INT64_MAX) goto bad; check_length=1; break;
  case EXPECT_OFFSET: if(parse_u64(optarg,&expected_offset)||expected_offset>(uint64_t)INT64_MAX) goto bad; check_offset=1; break;
@@ -122,6 +129,8 @@ int zent_recv(int argc,char **argv) {
  }
  if(optind!=argc||((!!addr)+(!!host)+(!!corr)!=1)||!port||!output||!*output) goto bad;
  if(have_resume_option && !resume) goto bad;
+ stream=init_cache_policy(cache_policy,&page_size);
+ if(stream<0) goto out;
  if(resume && !have_timeout) timeout=120;
  if(!valid_port(port)) { fprintf(stderr,"Invalid --port: choose a number from 9000 to 9010\n"); goto out; }
  if(host) addr=host;
@@ -154,6 +163,7 @@ int zent_recv(int argc,char **argv) {
  if(resume) {
   if(receive_identity(sock,h,&identity)<0) { progress_perror("read source identity"); goto disconnected; }
   if(resume_open(&state,output,&identity,&out,&done,&complete)<0) { perror("open resume state"); goto fail; }
+  cache_cursor=last_sync=done;
   temp=state.part;
   fprintf(stderr,"Confirmed: %llu/%llu bytes%s\n",(unsigned long long)done,(unsigned long long)total,complete?" (already complete)":"");
   if(send_reply(sock,"ZENTRDY2",2,0,done)<0) { progress_perror("send READY"); goto disconnected; }
@@ -164,8 +174,7 @@ int zent_recv(int argc,char **argv) {
   sprintf(temp,"%s.part.XXXXXX",output); out=mkstemp(temp); if(out<0) { perror("mkstemp"); goto fail; } created=1;
  }
  progress_begin(done,now_sec());
- if(!buf) { buf=malloc(cap); if(!buf) { perror("malloc"); goto fail; } }
- if(mode) {
+ if(mode && done<total) {
   if(pipe(pipes)<0) { perror("pipe, switching to rw"); mode=0; }
 #ifdef F_GETPIPE_SZ
   else {
@@ -178,9 +187,15 @@ int zent_recv(int argc,char **argv) {
 #endif
  }
  while(done<total) {
+  uint64_t remaining=total-done;
+  size_t capacity=mode?pipe_cap:cap,want;
+  if(resume || stream) {
+   uint64_t until_sync=checkpoint-(done-last_sync);
+   if(remaining>until_sync) remaining=until_sync;
+  }
+  want=remaining<capacity?(size_t)remaining:capacity;
   if(mode) {
-   size_t want=(total-done<pipe_cap)?(size_t)(total-done):pipe_cap; ssize_t n; size_t pending;
-   if(resume && checkpoint-(done-state.checkpoint)<want) want=(size_t)(checkpoint-(done-state.checkpoint));
+   ssize_t n; size_t pending;
    do { n=splice(sock,NULL,pipes[1],NULL,want,0); } while(n<0 && errno==EINTR);
    if(n<0 && unsupported(errno)) { progress_clear(); fprintf(stderr,"socket splice unavailable; switching to rw\n"); mode=0; continue; }
    if(n<=0) { if(!n) { progress_clear(); fprintf(stderr,"Unexpected EOF\n"); errno=ECONNRESET; } else progress_perror("socket splice"); goto disconnected; }
@@ -190,7 +205,7 @@ int zent_recv(int argc,char **argv) {
     if(n<0 && unsupported(errno)) {
      uint64_t before=done;
      progress_clear(); fprintf(stderr,"file splice unavailable; switching to rw\n");
-     if(drain_pipe(pipes[0],out,pending,buf,cap,&done)<0) { perror("drain pipe"); goto fail; }
+     if(drain_pipe(pipes[0],out,pending,&done)<0) { perror("drain pipe"); goto fail; }
      accounted+=done-before;
      mode=0; break;
     }
@@ -198,16 +213,20 @@ int zent_recv(int argc,char **argv) {
     pending-=(size_t)n; done+=(uint64_t)n; accounted+=(uint64_t)n;
    }
   } else {
-   size_t want=(total-done<cap)?(size_t)(total-done):cap; ssize_t n;
-   if(resume && checkpoint-(done-state.checkpoint)<want) want=(size_t)(checkpoint-(done-state.checkpoint));
-   if(batch) { n=read_full(sock,buf,want)<0?-1:(ssize_t)want; }
-   else { do { n=read(sock,buf,want); } while(n<0 && errno==EINTR); }
+   ssize_t n;
+   if(!buf) { buf=malloc(cap); if(!buf) { perror("malloc"); goto fail; } }
+   /* A disconnect can return a short batch. Save those bytes before retrying. */
+   do { n=recv(sock,buf,want,batch?MSG_WAITALL:0); } while(n<0 && errno==EINTR);
    if(n<=0) { if(!n) { progress_clear(); fprintf(stderr,"Unexpected EOF\n"); errno=ECONNRESET; } else progress_perror("receive"); goto disconnected; }
    if(write_full(out,buf,(size_t)n)<0) { progress_perror("write output"); goto fail; }
    done+=(uint64_t)n; accounted+=(uint64_t)n;
   }
-  if(resume && done-state.checkpoint>=checkpoint) {
-   if(resume_checkpoint(&state,out,done)<0) { progress_perror("save checkpoint"); goto fail; }
+  if((resume || stream) && done<total && done-last_sync>=checkpoint) {
+   if(resume) {
+    if(resume_checkpoint(&state,out,done)<0) { progress_perror("save checkpoint"); goto fail; }
+   } else if(fdatasync(out)<0) { progress_perror("sync output"); goto fail; }
+   last_sync=done;
+   release_cache(out,&cache_cursor,done,&page_size);
   }
   progress("received",done,total,start,&last,interval);
  }
@@ -222,7 +241,10 @@ int zent_recv(int argc,char **argv) {
   if(resume) {
    fprintf(stderr,"Saving final checkpoint before publishing\n");
    if(resume_checkpoint(&state,out,done)<0) { perror("save final checkpoint"); goto fail; }
-  } else if(sync_file && fsync(out)<0) { perror("fsync"); goto fail; }
+  } else if(sync_file) {
+   if(fsync(out)<0) { perror("fsync"); goto fail; }
+  } else if(stream && fdatasync(out)<0) { perror("sync output"); goto fail; }
+  release_cache(out,&cache_cursor,done,&page_size);
   if(close(out)<0) { out=-1; perror("close output"); goto fail; } out=-1;
   if(link(temp,output)<0) { perror("publish output (existing files are not overwritten)"); goto fail; }
   if(unlink(temp)<0) fprintf(stderr,"Warning: cannot remove temporary link %s: %s\n",temp,strerror(errno));
@@ -238,6 +260,7 @@ int zent_recv(int argc,char **argv) {
   progress_clear();
   if(out>=0) {
    if(ftruncate(out,(off_t)done)<0 || resume_checkpoint(&state,out,done)<0) { perror("save interrupted transfer"); goto fail; }
+   release_cache(out,&cache_cursor,done,&page_size);
    if(close(out)<0) { out=-1; perror("close interrupted output"); goto fail; } out=-1;
   }
   fprintf(stderr,"Partial transfer retained; confirmed %llu bytes\n",(unsigned long long)state.checkpoint);
