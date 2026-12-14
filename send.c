@@ -31,9 +31,9 @@ void zent_send_usage(FILE *f) {
  "  --skip SEC            スキップする秒数（10進整数、既定: 0）\n"
  "  --bs BYTES            1秒あたりのバイト数（既定: 256000000 = 256 MB）\n"
  "  --offset BYTES        秒数換算に加算する基準バイト位置（既定: 0）\n"
- "  --rate-mib N          送信上限（MiB/秒、0〜1048576、0で無制限）\n"
+ "  --rate-mib N          自動調整時の送信上限（MiB/秒、0〜1048576、0で上限なし）\n"
  "                        未指定時は環境変数 ZENT_RATE_MIB、なければ0\n"
- "  --send-chunk-mib N    1回のsendfile要求量（1〜2047 MiB、既定: 16）\n"
+ "  --send-chunk-mib N    1回のsendfile要求量の上限（1〜2047 MiB、既定: 16）\n"
  "  --readahead auto|off  auto: 順次読み出しをOSに助言（既定）\n"
  "                        off: 助言しない。OSの先読みは無効になりません\n"
  "  --prefetch-mib N      明示的な先読み窓（0〜2047 MiB、既定: 0で無効）\n"
@@ -52,7 +52,8 @@ void zent_send_examples(FILE *f) {
  "\n"
  "開始位置 = --offset + --skip × --bs、送信バイト数 = --length × --bs。\n"
  "秒数は整数です。--offset と --bs の単位はバイトです。\n"
- "--rate-mib は転送速度の目安で、記録レートを指定する --bs とは別です。\n"
+ "送信速度は読み出しとTCP送信の待ち時間に応じて自動調整します。\n"
+ "--bs は切り出しに使う記録レートです。\n"
  "両側に --resume を付けると、同期済み位置から再開します。更新版が両側に\n"
  "必要です。送信元のホスト・絶対パス・ファイル情報・範囲を照合するため、\n"
  "再開前に送信元を変更・移動しないでください。内容のハッシュ照合はしません。\n"
@@ -103,6 +104,56 @@ static int pace_until(double deadline) {
  }
 }
 
+struct steady_pacer {
+ double rate, ceiling; /* bytes per second */
+ double sample_start, active;
+ uint64_t bytes;
+ unsigned hold_samples;
+ int ramping;
+};
+
+static void steady_begin(struct steady_pacer *pacer, double now, uint64_t limit) {
+ memset(pacer,0,sizeof(*pacer));
+ pacer->sample_start=now;
+ pacer->ceiling=(double)limit;
+ pacer->rate=256000000.0;
+ if(limit && pacer->rate>pacer->ceiling) pacer->rate=pacer->ceiling;
+ pacer->ramping=1;
+}
+
+/* Count read and socket time separately from deliberate sleeps. A low
+ * delivered rate alone can also result from scheduling or progress output. */
+static void steady_sample(struct steady_pacer *pacer, uint64_t bytes,
+                          double active, double now) {
+ double elapsed=now-pacer->sample_start;
+ double delivered, busy;
+ pacer->bytes+=bytes;
+ pacer->active+=active;
+ if(elapsed<1.0) return;
+
+ delivered=(double)pacer->bytes/elapsed;
+ busy=pacer->active/elapsed;
+ if(busy>=0.90 || (busy>=0.50 && delivered<0.90*pacer->rate)) {
+  /* Leave room for competing I/O. Bound the effect of an isolated stall. */
+  double next=0.90*delivered;
+  if(next<0.60*pacer->rate) next=0.60*pacer->rate;
+  pacer->rate=next<MIB ? MIB : next;
+  pacer->ramping=0;
+  pacer->hold_samples=3;
+ } else if(busy>0.75 || delivered<0.95*pacer->rate) {
+  pacer->ramping=0;
+  pacer->hold_samples=3;
+ } else if(pacer->hold_samples) {
+  --pacer->hold_samples;
+ } else {
+  pacer->rate*=pacer->ramping ? 1.10 : 1.04;
+  if(pacer->ceiling>0 && pacer->rate>pacer->ceiling) pacer->rate=pacer->ceiling;
+ }
+ pacer->sample_start=now;
+ pacer->bytes=0;
+ pacer->active=0;
+}
+
 /* Extend the hinted window after enough new data enters it. The kernel
  * decides how many pages it actually brings into cache. */
 static int prefetch_range(int fd, uint64_t *cursor, uint64_t pos,
@@ -122,7 +173,8 @@ static int prefetch_range(int fd, uint64_t *cursor, uint64_t pos,
 int zent_send(int argc,char **argv) {
  enum { INPUT=256, OFFSET, SKIP, BS, LENGTH, HOST, CORR, PORT, RATE, CHUNK, READAHEAD, PREFETCH, RETRIES, PROGRESS, NO_PROGRESS, RESUME, TRANSFER_RETRIES, TIMEOUT, CACHE_POLICY };
  static const struct option opts[]={ {"input",1,0,INPUT},{"offset",1,0,OFFSET},{"skip",1,0,SKIP},{"bs",1,0,BS},{"length",1,0,LENGTH},{"host",1,0,HOST},{"corr",1,0,CORR},{"port",1,0,PORT},{"rate-mib",1,0,RATE},{"send-chunk-mib",1,0,CHUNK},{"readahead",1,0,READAHEAD},{"prefetch-mib",1,0,PREFETCH},{"connect-retries",1,0,RETRIES},{"progress-sec",1,0,PROGRESS},{"no-progress",0,0,NO_PROGRESS},{"resume",0,0,RESUME},{"transfer-retries",1,0,TRANSFER_RETRIES},{"idle-timeout",1,0,TIMEOUT},{"cache-policy",1,0,CACHE_POLICY},{"help",0,0,'h'},{0,0,0,0} };
- const char *input=NULL,*host=NULL,*port=NULL,*corr=NULL; uint64_t offset=0,length=0,base=0,skip=0,seconds=0,bs=256000000,rate_mib=0,chunk=16,prefetch=0,x,done=0; int havelen=0,fd=-1,sock=-1,c,rc=1,seq=1; unsigned interval=1; struct stat st; off_t pos; unsigned char h[HEADER_SIZE],ack[ACK_SIZE]; double start=0,last=0,deadline=0;
+ const char *input=NULL,*host=NULL,*port=NULL,*corr=NULL; uint64_t offset=0,length=0,base=0,skip=0,seconds=0,bs=256000000,rate_mib=0,chunk=16,prefetch=0,x,done=0; int havelen=0,fd=-1,sock=-1,c,rc=1,seq=1; unsigned interval=1; struct stat st; off_t pos; unsigned char h[HEADER_SIZE],ack[ACK_SIZE]; double start=0,last=0;
+ struct steady_pacer pacer;
  unsigned retries=0; int timed=0,have_rate=0; const char *env_rate;
  unsigned transfer_retries=3,attempt=0,timeout=0; int resume=0,have_timeout=0,have_transfer_retries=0;
  uint64_t transmitted=0; struct transfer_id identity,current;
@@ -172,12 +224,7 @@ int zent_send(int argc,char **argv) {
  start=last=now_sec(); timed=1;
  chunk*=MIB; prefetch*=MIB;
  if(page_size>0 && chunk>cache_batch) chunk=cache_batch;
- if(rate_mib) {
-  uint64_t pace_chunk=(rate_mib*MIB)/20;
-  if(pace_chunk>4*MIB) pace_chunk=4*MIB;
-  if(chunk>pace_chunk) chunk=pace_chunk;
-  fprintf(stderr,"Send rate limit: %llu MiB/s (average)\n",(unsigned long long)rate_mib);
- }
+ if(rate_mib) fprintf(stderr,"Send rate limit: %llu MiB/s (average)\n",(unsigned long long)rate_mib);
  attempt_transfer:
  if(resume && (source_identity(fd,input,offset,length,&current)<0 || current.size!=identity.size || memcmp(current.bytes,identity.bytes,identity.size))) {
   fprintf(stderr,"Source changed; refusing to resume\n"); goto out;
@@ -187,7 +234,7 @@ int zent_send(int argc,char **argv) {
  if(socket_timeout(sock,timeout)<0) { perror("socket timeout"); goto out; }
  memset(h,0,sizeof(h)); memcpy(h,"FASTRAW1",8); put32(h+8,1); put64(h+16,length); put64(h+24,offset);
  if(write_full(sock,resume?identity.bytes:h,resume?identity.size:sizeof(h))<0) { progress_perror("send header"); goto disconnected; }
- done=0; deadline=0;
+ done=0;
  if(resume) {
   if(read_full(sock,ack,sizeof(ack))<0) { progress_perror("read READY"); goto disconnected; }
   if(memcmp(ack,"ZENTRDY2",8) || get32(ack+8)!=2 || get32(ack+12)!=0 || get64(ack+16)>length) {
@@ -198,15 +245,24 @@ int zent_send(int argc,char **argv) {
  }
  pos=(off_t)(offset+done);
  cache_cursor=prefetch_cursor=(uint64_t)pos;
- progress_begin(done,now_sec()); last=now_sec();
+ last=now_sec();
+ progress_begin(done,last);
+ steady_begin(&pacer,last,rate_mib*MIB);
  while(done<length) {
-  size_t nreq=(size_t)((length-done<chunk)?length-done:chunk); ssize_t n; double before=0;
+  size_t nreq=(size_t)((length-done<chunk)?length-done:chunk);
+  ssize_t n;
+  double before=now_sec(), active;
+  if(before<=0) { progress_clear(); fprintf(stderr,"Cannot read monotonic clock for pacing\n"); goto out; }
+  /* At most 10 ms worth of data per adaptive batch, including after stalls. */
+  if(nreq>pacer.rate/100) nreq=(size_t)(pacer.rate/100);
   if(prefetch && prefetch_range(fd,&prefetch_cursor,(uint64_t)pos,offset+length,prefetch)<0) {
    progress_perror("readahead (continuing)"); prefetch=0;
   }
-  if(rate_mib) { before=now_sec(); if(before<=0) { progress_clear(); fprintf(stderr,"Cannot read monotonic clock for rate limit\n"); goto out; } if(deadline<before) deadline=before; }
   n=sendfile(sock,fd,&pos,nreq); if(n<0) { if(errno==EINTR) continue; progress_perror("sendfile"); goto disconnected; } if(!n) { progress_clear(); fprintf(stderr,"Unexpected input EOF\n"); goto out; } done+=(uint64_t)n; transmitted+=(uint64_t)n;
-  if(rate_mib) { deadline+=(double)n/((double)rate_mib*1048576.0); if(pace_until(deadline)<0) { progress_perror("rate limit wait"); goto out; } }
+  active=now_sec()-before;
+  /* Start a fresh deadline for every batch, with no credit for a stall. */
+  if(pace_until(before+(double)n/pacer.rate)<0) { progress_perror("rate limit wait"); goto out; }
+  steady_sample(&pacer,(uint64_t)n,active,now_sec());
   progress("sent",done,length,start,&last,interval);
   /* Keep a recent batch for pages still referenced by TCP. */
   if(page_size>0 && (uint64_t)pos-cache_cursor>=2*cache_batch)

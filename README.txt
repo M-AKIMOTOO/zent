@@ -1,5 +1,8 @@
 zent (Zero-copy Efficient Network Transfer)
 ==========================================
+Version 1.1.0
+
+Print the binary version with ./zent --version.
 
 Build on each machine:
   make
@@ -76,8 +79,8 @@ Sender options:
   --skip SEC                 skip seconds (default 0)
   --bs BYTES                 bytes per second (default 256000000)
   --offset BYTES             byte base added to skip (default 0)
-  --rate-mib N               average send limit in MiB/s (0 means unlimited)
-  --send-chunk-mib N         sendfile request size, 1..2047 (default 16)
+  --rate-mib N               optional ceiling in MiB/s (0 means automatic pacing only)
+  --send-chunk-mib N         maximum sendfile request, 1..2047 (default 16)
   --connect-retries N        retry refused connections N times, once per second
   --resume                   resume a matching transfer; see below
   --transfer-retries N      retry interrupted connections N times (default 3)
@@ -115,12 +118,21 @@ pages still in use. Sync latency can reduce throughput,
 and rereading discarded pages can require disk I/O. Stream works with both
 wire protocol versions and can be enabled independently at each end.
 
-Use --rate-mib 100 to pace sending at up to about 100 MiB/s. Alternatively,
-ZENT_RATE_MIB=100 sets the limit for zent and existing generated sender scripts;
-an explicit --rate-mib overrides the environment variable. The default is 0
-(unlimited). This is a per-sender data rate, not an I/O priority or a strict
-instantaneous limit on the receiver's disk: page-cache writeback may be bursty.
-When multiple senders run, their limits add together.
+Automatic pacing is active for every transfer. Each connection starts at
+256 MB/s (256000000 bytes/s) or the configured ceiling if lower. Each sendfile
+request covers at most 10 ms of the current pace. After a stall the sender
+starts a fresh interval, so it cannot accumulate credit for a later burst.
+About once a second it measures payload throughput and the fraction of time
+spent reading and sending. With headroom it initially increases the pace by
+10% per sample. When I/O takes up most of the interval it reduces the pace.
+After pressure subsides, three good samples precede gradual 4% increases.
+Short scans may finish during startup. Progress and final rates use MiB/s.
+
+Use --rate-mib 100 or ZENT_RATE_MIB=100 to add a ceiling of 100 MiB/s.
+The option overrides the environment. Zero leaves the pace under automatic
+control. Each sender adjusts independently. Receiver congestion becomes
+visible once it slows TCP writes. Disk caches can delay this feedback.
+The sender cannot reserve disk bandwidth for recording or correlation.
 
 Resuming large transfers (opt-in):
   receiver: ./zent --recv --host 192.168.10.2 --port 9002 \
@@ -243,7 +255,9 @@ combined sender and receiver CPU seconds per GiB and each process's peak RSS
 in KiB (Linux VmHWM, when available). File page cache and TCP/kernel buffers
 are outside these process RSS figures. --resume includes
 checkpoint overhead. --cases splice,rw selects a subset. --zent selects the
-binary, --port selects a free local port in 9000..9010. It creates/removes its
+binary, --port selects a free local port in 9000..9010. Automatic pacing
+restarts for each run, so short runs can mainly reflect the initial pace.
+It creates/removes its
 own temporary output directory; input/existing outputs are not modified.
 It writes the selected byte count for EACH mode/repeat and reads each result
 for verification. It measures receiver/storage behavior, not the PC1-to-PC2

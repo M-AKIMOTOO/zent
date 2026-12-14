@@ -307,7 +307,7 @@ def main():
     p.add_option('--odir', metavar='DIR', help=u'必須。受信ファイルの保存先。通常は受信スクリプトのscp転送先にも使用。')
     p.add_option('--ant', metavar='NUM', help=u'DRG使用時は必須。0: YAMAGU32/K、1: YAMAGU34/L。受信ファイル名に使用。')
     p.add_option('--bs', '--data-rate', dest='data_rate', metavar='BYTES', default='256000000', help=u'記録データの1秒あたりのバイト数（既定: 256000000）。')
-    p.add_option('--rate-mib', metavar='N', default='0', help=u'送信速度の上限（MiB/秒、0〜1048576、既定: 0で無制限）。生成スクリプトは ZENT_RATE_MIB でも変更可能。')
+    p.add_option('--rate-mib', metavar='N', default='0', help=u'自動調整時の送信上限（MiB/秒、0〜1048576、既定の0は自動調整のみ）。生成スクリプトは ZENT_RATE_MIB でも変更可能。')
     p.add_option('--resume', action='store_true', default=False, help=u'両スクリプトで途中再開と照合済みの完了ファイル再利用を有効にする。両側に更新版zentが必要。')
     p.add_option('--file-offset', metavar='BYTES', default='0', help=u'記録開始時刻に対応するファイル内の基準バイト位置（既定: 0）。')
     p.add_option('--exclude-scan', metavar='LIST', action='append', default=[], help=u'除外するDRG順のスキャン番号または範囲。例: 2,5-7。繰り返し指定可能。')

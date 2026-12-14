@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include "version.h"
 
 int zent_send(int argc, char **argv);
 int zent_recv(int argc, char **argv);
@@ -18,10 +19,15 @@ static void usage(FILE *stream) {
        "  zent --recv (--host HOST | --corr NUM | --bind IP) --port PORT --output FILE [オプション]\n"
        "  zent --send --input FILE --length SEC (--host HOST | --corr NUM) --port PORT [オプション]\n"
        "\n"
-       "引数なし、または --help で全オプションの説明と使用例を表示します。\n", stream);
+       "引数なし、または --help で全オプションの説明と使用例を表示します。\n"
+       "--version でバージョンを表示します。\n", stream);
 }
 
 int main(int argc, char **argv) {
+ if(argc==2 && !strcmp(argv[1],"--version")) {
+  printf("zent %s\n",ZENT_VERSION);
+  return 0;
+ }
  if(argc==1 || (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h")))) {
   usage(stdout);
   fputs("\n========== 送信オプション ==========\n\n", stdout);

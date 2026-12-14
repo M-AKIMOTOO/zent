@@ -12,6 +12,7 @@ zent: zent.o send.o recv.o common.o resume.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 send.o recv.o common.o: common.h
+zent.o: version.h
 send.o recv.o resume.o: resume.h
 resume.o: common.h
 

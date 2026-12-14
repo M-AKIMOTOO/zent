@@ -94,6 +94,7 @@ def main():
         policy = os.environ.get('ZENT_CACHE_POLICY') or 'auto'
         child_env = dict(os.environ, ZENT_RESOURCE_STATS='1')
         print('Source is read once for SHA-256 before timing. Cache policy: %s.' % policy)
+        print('Each run starts a new sender. Short runs may be limited by its initial pacing rate.')
         reference = digest(options.input, offset, length)
         rows = []; timings = dict((name, []) for name, _ in cases)
         for iteration in range(runs):
